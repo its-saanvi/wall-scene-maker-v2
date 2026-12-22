@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+
+echo "Checking Node.js and npm"
+SECONDS=0
+if ! command -v npm >/dev/null 2>&1 || ! node -e '
+  const [major, minor] = process.versions.node.split(".").map(Number);
+  process.exit((major === 20 && minor >= 19) ||
+    (major === 22 && minor >= 12) || major > 22 ? 0 : 1);
+'; then
+  # Install an LTS release only when the base image lacks a Vite-compatible Node.
+  admin=()
+  if (( EUID != 0 )); then
+    admin=(sudo)
+  fi
+  missing=()
+  for package in ca-certificates curl xz-utils; do
+    if ! dpkg-query -W -f='${Status}' "$package" 2>/dev/null | grep -qx 'install ok installed'; then
+      missing+=("$package")
+    fi
+  done
+  if (( ${#missing[@]} )); then
+    "${admin[@]}" apt-get update
+    "${admin[@]}" env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${missing[@]}"
+  fi
+
+  case "$(uname -m)" in
+    x86_64) arch=x64 ;;
+    aarch64) arch=arm64 ;;
+    *) echo "Unsupported Node.js architecture: $(uname -m)" >&2; exit 1 ;;
+  esac
+  version=24.24.0
+  archive="node-v${version}-linux-${arch}.tar.xz"
+  download_dir="$(mktemp -d)"
+  trap 'rm -rf -- "$download_dir"' EXIT
+  curl --compressed -fsSL "https://nodejs.org/dist/v${version}/${archive}" -o "$download_dir/$archive"
+  curl --compressed -fsSL "https://nodejs.org/dist/v${version}/SHASUMS256.txt" -o "$download_dir/SHASUMS256.txt"
+  (cd "$download_dir"; grep "  ${archive}$" SHASUMS256.txt | sha256sum --check -)
+  "${admin[@]}" mkdir -p /usr/local
+  "${admin[@]}" tar -xJf "$download_dir/$archive" -C /usr/local --strip-components=1
+  export PATH="/usr/local/bin:$PATH"
+fi
+echo "Using Node.js $(node --version), npm $(npm --version) (${SECONDS}s)"
+
+echo "Installing dependencies from package-lock.json (reusing restored node_modules)"
+SECONDS=0
+# npm install reconciles a warm tree without npm ci's unconditional deletion.
+# --no-save keeps npm-version-specific lockfile metadata out of the working tree.
+npm install --no-save --prefer-offline --no-audit --no-fund --include=dev
+echo "Dependencies ready (${SECONDS}s)"
